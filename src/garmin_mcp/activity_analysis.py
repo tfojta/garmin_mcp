@@ -15,6 +15,7 @@ import gzip
 import io
 import json
 import os
+import uuid
 import zipfile
 from typing import Any, Dict, List, Optional, Union
 
@@ -328,6 +329,13 @@ def _serialize_fit_field(field: Any, message: Any = None) -> Dict[str, Any]:
     field_type = getattr(field, "field_type", None)
     if isinstance(field_type, str):
         serialized["field_type"] = field_type
+    if field_type == "devfield":
+        # Links the value to developer_data.applications / fields.
+        dev_data_index = getattr(
+            getattr(field, "field", None), "dev_data_index", None
+        )
+        if isinstance(dev_data_index, int):
+            serialized["developer_data_index"] = dev_data_index
 
     value = getattr(field, "value", None)
     raw_value = getattr(field, "raw_value", None)
@@ -367,6 +375,135 @@ def _fit_global_message_number(message: Any) -> Optional[int]:
             if isinstance(value, int):
                 return value
     return None
+
+
+# ---------------------------------------------------------------------------
+# Developer (Connect IQ) data
+# ---------------------------------------------------------------------------
+
+_DEVELOPER_DATA_MESSAGE_TYPES = ("developer_data_id", "field_description")
+
+
+def _fit_uuid(value: Any) -> Any:
+    """Format a 16-byte FIT byte array (e.g. a Connect IQ app ID) as a UUID."""
+    if isinstance(value, (list, tuple, bytes, bytearray)) and len(value) == 16:
+        try:
+            return str(uuid.UUID(bytes=bytes(value)))
+        except (TypeError, ValueError):
+            pass
+    return _json_safe_fit_value(value)
+
+
+def _fit_message_values(message: Any) -> Dict[str, Any]:
+    """Return a message's decoded field values keyed by field name."""
+    values: Dict[str, Any] = {}
+    fields = getattr(message, "fields", None)
+    if not isinstance(fields, (list, tuple)):
+        return values
+    for field in fields:
+        name = getattr(field, "name", None)
+        if name and name not in values:
+            values[str(name)] = getattr(field, "value", None)
+    return values
+
+
+def _summarize_developer_data(messages: List[Any]) -> Optional[Dict[str, Any]]:
+    """Parse developer_data_id / field_description messages into a catalogue.
+
+    Connect IQ apps (and other third-party sources such as Stryd) register
+    themselves with a ``developer_data_id`` message and describe each of their
+    custom fields with a ``field_description`` message. Values of those fields
+    then appear inside regular messages (session, lap, record, ...) as
+    developer fields tagged with a ``developer_data_index``.
+    """
+    applications: Dict[Any, Dict[str, Any]] = {}
+    fields: List[Dict[str, Any]] = []
+
+    for message in messages:
+        message_type = getattr(message, "name", None)
+        if message_type not in _DEVELOPER_DATA_MESSAGE_TYPES:
+            continue
+        values = _fit_message_values(message)
+
+        if message_type == "developer_data_id":
+            index = values.get("developer_data_index")
+            application = {
+                "developer_data_index": index,
+                "application_id": _fit_uuid(values.get("application_id")),
+                "application_version": values.get("application_version"),
+                "developer_id": _fit_uuid(values.get("developer_id")),
+                "manufacturer_id": values.get("manufacturer_id"),
+            }
+            applications[index] = {
+                key: _json_safe_fit_value(value)
+                for key, value in application.items()
+                if value is not None
+            }
+            continue
+
+        field_name = values.get("field_name")
+        if isinstance(field_name, (list, tuple)):
+            # FIT allows one name per language; the first is the default.
+            field_name = next((name for name in field_name if name), None)
+        units = values.get("units")
+        if isinstance(units, (list, tuple)):
+            units = next((unit for unit in units if unit), None)
+
+        description = {
+            "developer_data_index": values.get("developer_data_index"),
+            "field_definition_number": values.get("field_definition_number"),
+            "field_name": field_name,
+            "units": units,
+            "fit_base_type": values.get("fit_base_type_id"),
+            "native_mesg_num": values.get("native_mesg_num"),
+            "native_field_num": values.get("native_field_num"),
+            "scale": values.get("scale"),
+            "offset": values.get("offset"),
+            "array": values.get("array"),
+            "components": values.get("components"),
+            "accumulate": values.get("accumulate"),
+            "bits": values.get("bits"),
+            "fit_base_unit_id": values.get("fit_base_unit_id"),
+        }
+        fields.append({
+            key: _json_safe_fit_value(value)
+            for key, value in description.items()
+            if value is not None
+        })
+
+    if not applications and not fields:
+        return None
+
+    for field in fields:
+        application = applications.get(field.get("developer_data_index"))
+        if application and "application_id" in application:
+            field["application_id"] = application["application_id"]
+
+    return {
+        "applications": list(applications.values()),
+        "fields": fields,
+    }
+
+
+def _developer_field_values(message: Any) -> Dict[str, Any]:
+    """Return a message's developer (Connect IQ) field values keyed by name."""
+    values: Dict[str, Any] = {}
+    fields = getattr(message, "fields", None)
+    if not isinstance(fields, (list, tuple)):
+        return values
+    for field in fields:
+        if getattr(field, "field_type", None) != "devfield":
+            continue
+        value = getattr(field, "value", None)
+        if value is None:
+            continue
+        name = str(getattr(field, "name", None) or "unknown_dev_field")
+        if name in values:
+            # Two apps may use the same field name; keep both.
+            dev_index = getattr(getattr(field, "field", None), "dev_data_index", None)
+            name = f"{name} [dev {dev_index}]"
+        values[name] = _json_safe_fit_value(value)
+    return values
 
 
 def _parse_fit_messages(
@@ -508,6 +645,9 @@ def _parse_fit_messages(
     result = {
         "fit_size_bytes": len(fit_bytes),
         "message_counts": message_counts,
+        # Always summarized from the whole file, independent of filters and
+        # pagination, so Connect IQ field names/units/apps are always known.
+        "developer_data": _summarize_developer_data(fit_messages),
         "returned_message_counts": returned_counts,
         "record_stream": record_stream,
         "pagination": pagination,
@@ -1100,6 +1240,7 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
     # Requires "Log HRV" enabled on the watch AND a chest strap paired.
     rr_pairs: List[tuple] = []  # (record_timestamp, rr_seconds)
     last_record_ts = None
+    developer_data_messages: List[Any] = []
 
     # Track last values for context at shift time
     last_cadence: Optional[float] = None
@@ -1145,6 +1286,7 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
             session["avg_left_power_pct"] = _decode_left_right_balance(balance_raw)
             if session["avg_left_power_pct"] is not None:
                 session["avg_right_power_pct"] = round(100.0 - session["avg_left_power_pct"], 1)
+            session["developer_fields"] = _developer_field_values(message) or None
             session = {k: v for k, v in session.items() if v is not None}
 
         # ------------------------------------------------------------------
@@ -1175,6 +1317,7 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
             if left_pct is not None:
                 lap["avg_left_power_pct"] = left_pct
                 lap["avg_right_power_pct"] = round(100.0 - left_pct, 1)
+            lap["developer_fields"] = _developer_field_values(message) or None
             lap = {k: v for k, v in lap.items() if v is not None}
 
             # Variability Index per lap
@@ -1287,8 +1430,12 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
                 except (IndexError, TypeError):
                     pass
 
+            record["developer_fields"] = _developer_field_values(message) or None
             record = {k: v for k, v in record.items() if v is not None}
             records.append(record)
+
+        elif msg_type in _DEVELOPER_DATA_MESSAGE_TYPES:
+            developer_data_messages.append(message)
 
         # ------------------------------------------------------------------
         # HRV — R-R intervals (one or more per message in field 'time')
@@ -1337,6 +1484,10 @@ def _parse_fit(fit_bytes: bytes, include_records: bool) -> dict:
         "shift_summary": shift_summary,
         "shifts": shifts,
     }
+
+    developer_data = _summarize_developer_data(developer_data_messages)
+    if developer_data:
+        result["developer_data"] = developer_data
 
     if climbs:
         result["climbs"] = climbs
@@ -1478,6 +1629,15 @@ def register_tools(app):
         and each field includes its decoded value plus units and definition
         number when available. Unknown and duplicate fields are retained.
 
+        Connect IQ / third-party developer data (e.g. Stryd) is summarized in
+        ``developer_data`` from the file's developer_data_id and
+        field_description messages: ``applications`` (developer_data_index,
+        application_id UUID, version) and ``fields`` (name, units, base type,
+        native message/field, owning app). Developer field values inside
+        messages have field_type "devfield" and a developer_data_index linking
+        them to that catalogue. This summary always covers the whole file,
+        regardless of message_types or pagination.
+
         Garmin Connect edits made after upload may be stored only in Garmin's
         service and are not necessarily written back into the original FIT file.
         This tool intentionally does not merge those service-side edits.
@@ -1571,6 +1731,9 @@ def register_tools(app):
         - HR drift / cardiac drift coefficient (aerobic decoupling for rides ≥60 min)
         - Temperature correlation: avg HR/power in hottest vs. coolest portions of ride
         - Power Duration Curve: best mean maximal power at 5s, 30s, 1min, 5min, 10min, 20min, 60min
+        - Connect IQ / third-party developer fields (e.g. Stryd power): the catalogue of
+          apps and field descriptions in ``developer_data``, and values as
+          ``developer_fields`` on the session, each lap, and each record
         - Optional full per-second time series when include_records=True
 
         Shift quality:

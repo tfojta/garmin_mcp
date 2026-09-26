@@ -1231,6 +1231,141 @@ async def test_fit_hrv_lap_below_minimum_gets_no_hrv(app_with_activity_analysis,
 
 
 # ---------------------------------------------------------------------------
+# Developer (Connect IQ) data — real fitparse decoding of a generated FIT file
+# ---------------------------------------------------------------------------
+
+DEV_APP_ID = bytes.fromhex("18fb2cf01a4b430dad66988c847421f4")
+
+
+def _build_fit_with_developer_data() -> bytes:
+    """Build a minimal FIT file with one Connect IQ app and two dev fields."""
+    import struct
+    from fitparse.records import Crc
+
+    def crc(data):
+        c = Crc()
+        c.update(data)
+        return c.value
+
+    def text(value, size):
+        encoded = value.encode()
+        return encoded + b"\0" * (size - len(encoded))
+
+    def definition(local, global_num, fields, dev_fields=()):
+        header = 0x40 | local | (0x20 if dev_fields else 0)
+        out = struct.pack("<BBBHB", header, 0, 0, global_num, len(fields))
+        out += b"".join(struct.pack("BBB", *f) for f in fields)
+        if dev_fields:
+            out += struct.pack("B", len(dev_fields))
+            out += b"".join(struct.pack("BBB", *f) for f in dev_fields)
+        return out
+
+    ts = 1000000000
+    body = definition(0, 0, [(0, 1, 0x00), (1, 2, 0x84), (4, 4, 0x86)])
+    body += b"\x00" + struct.pack("<BHI", 4, 1, ts)
+    # developer_data_id: application_id, developer_data_index, application_version
+    body += definition(1, 207, [(1, 16, 0x0D), (3, 1, 0x02), (4, 4, 0x86)])
+    body += b"\x01" + DEV_APP_ID + struct.pack("<BI", 0, 165)
+    # field_description: dev index, field num, base type, name, units, native mesg/field
+    body += definition(2, 206, [
+        (0, 1, 0x02), (1, 1, 0x02), (2, 1, 0x02), (3, 16, 0x07),
+        (8, 16, 0x07), (14, 2, 0x84), (15, 1, 0x02),
+    ])
+    body += b"\x02" + struct.pack("<BBB", 0, 0, 0x84) + text("Power", 16)
+    body += text("Watts", 16) + struct.pack("<HB", 20, 7)
+    body += b"\x02" + struct.pack("<BBB", 0, 10, 0x84) + text("Lap Power", 16)
+    body += text("Watts", 16) + struct.pack("<HB", 19, 7)
+    # records carrying dev field 0, then a lap carrying dev field 10
+    body += definition(3, 20, [(253, 4, 0x86), (3, 1, 0x02)], [(0, 2, 0)])
+    for i in range(3):
+        body += b"\x03" + struct.pack("<IBH", ts + i, 120 + i, 250 + i)
+    body += definition(4, 19, [(253, 4, 0x86)], [(10, 2, 0)])
+    body += b"\x04" + struct.pack("<IH", ts + 3, 251)
+
+    header = struct.pack("<BBHI4s", 14, 0x20, 2132, len(body), b".FIT")
+    header += struct.pack("<H", crc(header))
+    fit = header + body
+    return fit + struct.pack("<H", crc(fit))
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_messages_summarizes_developer_data(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """developer_data_id / field_description are parsed into a catalogue."""
+    mock_garmin_client.download_activity.return_value = _build_fit_with_developer_data()
+
+    result = await app_with_activity_analysis.call_tool(
+        "get_activity_fit_messages",
+        {"activity_id": ACTIVITY_ID, "message_types": ["lap"]},
+    )
+    data = json.loads(result[0][0].text)
+
+    app_id = "18fb2cf0-1a4b-430d-ad66-988c847421f4"
+    assert data["developer_data"]["applications"] == [
+        {"developer_data_index": 0, "application_id": app_id, "application_version": 165}
+    ]
+    fields = {f["field_name"]: f for f in data["developer_data"]["fields"]}
+    assert fields["Power"] == {
+        "developer_data_index": 0,
+        "field_definition_number": 0,
+        "field_name": "Power",
+        "units": "Watts",
+        "fit_base_type": "uint16",
+        "native_mesg_num": "record",
+        "native_field_num": 7,
+        "application_id": app_id,
+    }
+    assert fields["Lap Power"]["native_mesg_num"] == "lap"
+
+    # Filtered to laps, but the dev value still links back to the catalogue.
+    [lap] = data["messages"]
+    [dev_value] = [f for f in lap["fields"] if f.get("field_type") == "devfield"]
+    assert dev_value["name"] == "Lap Power"
+    assert dev_value["value"] == 251
+    assert dev_value["units"] == "Watts"
+    assert dev_value["developer_data_index"] == 0
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_messages_developer_data_null_without_dev_fields(
+    app_with_activity_analysis, mock_garmin_client
+):
+    mock_garmin_client.download_activity.return_value = b"\x00" * 20
+    message = _make_generic_fit_message("file_id", [(0, "type", "activity", None)])
+
+    with patch("garmin_mcp.activity_analysis.fitparse") as mock_fp:
+        mock_fp.FitFile.return_value = _mock_fitfile([message])
+        result = await app_with_activity_analysis.call_tool(
+            "get_activity_fit_messages", {"activity_id": ACTIVITY_ID}
+        )
+
+    assert json.loads(result[0][0].text)["developer_data"] is None
+
+
+@pytest.mark.asyncio
+async def test_get_activity_fit_data_includes_developer_fields(
+    app_with_activity_analysis, mock_garmin_client
+):
+    """Curated output exposes dev field values on laps/records plus the catalogue."""
+    mock_garmin_client.download_activity.return_value = _build_fit_with_developer_data()
+
+    result = await app_with_activity_analysis.call_tool(
+        "get_activity_fit_data", {"activity_id": ACTIVITY_ID, "include_records": True}
+    )
+    data = json.loads(result[0][0].text)
+
+    assert data["laps"][0]["developer_fields"] == {"Lap Power": 251}
+    assert [r["developer_fields"] for r in data["records"]] == [
+        {"Power": 250}, {"Power": 251}, {"Power": 252},
+    ]
+    assert data["developer_data"]["applications"][0]["application_id"] == (
+        "18fb2cf0-1a4b-430d-ad66-988c847421f4"
+    )
+    assert len(data["developer_data"]["fields"]) == 2
+
+
+# ---------------------------------------------------------------------------
 # Download config / directory resolution helpers
 # ---------------------------------------------------------------------------
 
