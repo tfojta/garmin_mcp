@@ -89,6 +89,19 @@ return an error string rather than raising, so a single bad call doesn't take do
 When adding a new tool, follow this pattern in the relevant existing module (or create a new module
 and wire it into `main()` the same way) rather than introducing a different registration style.
 
+Checklist for a new tool:
+- Check the method exists in python-garminconnect first: its
+  [example.py](https://github.com/cyberjunky/python-garminconnect/blob/master/example.py),
+  [demo.py](https://github.com/cyberjunky/python-garminconnect/blob/master/demo.py) and
+  `garminconnect/__init__.py` (pinned version in `pyproject.toml`) are the source of truth for
+  method names, signatures and response shapes. Not every Connect endpoint has a wrapper.
+- Add the tool name to exactly one set in `tool_annotations.py` (`READ_ONLY_TOOLS`,
+  `ADDITIVE_TOOLS` or `DESTRUCTIVE_TOOLS`, plus `IDEMPOTENT_TOOLS` / `LOCAL_ONLY_TOOLS` where
+  true). `tests/unit/test_tool_annotations.py` fails for any registered tool missing from it.
+- Add it to the matching `GARMIN_TOOL_PROFILE` subset(s) in `tool_profiles.py`.
+- Tools that write to Garmin should report failures through `write_errors.WriteTracker`, which
+  records whether the write may already have landed (`write_committed`) instead of a bare string.
+
 ### Startup sequence (`__init__.py`)
 
 - **Non-blocking login**: `_PendingGarminClient` runs Garmin login on a background daemon thread so
@@ -111,9 +124,10 @@ and wire it into `main()` the same way) rather than introducing a different regi
 
 Default transport is `stdio` (what Claude Desktop / MCP Inspector expect). `GARMIN_MCP_TRANSPORT`
 can select `streamable-http` or `sse` instead, in which case `GARMIN_MCP_HOST` /
-`GARMIN_MCP_PORT` control the bind address (default `127.0.0.1:8000` — the HTTP transport does no
-authentication itself, so this must sit behind an authenticating reverse proxy to be exposed beyond
-localhost) and a `GET /healthz` endpoint is added for liveness probes.
+`GARMIN_MCP_PORT` control the bind address (default `127.0.0.1:8000`) and `GET /healthz` /
+`GET /readyz` endpoints are added for probes. Setting `GARMIN_MCP_HTTP_TOKEN` makes every other
+request require `Authorization: Bearer <token>` (`http_auth.py`); without it the HTTP transport is
+unauthenticated and the server only prints a warning when bound to a non-loopback address.
 
 ### Auth & multi-account
 
