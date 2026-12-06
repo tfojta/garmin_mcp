@@ -8,9 +8,18 @@ import base64
 import threading
 
 import requests
+from dotenv import load_dotenv
 from mcp.server.fastmcp import FastMCP
 
 from garminconnect import Garmin, GarminConnectAuthenticationError, GarminConnectConnectionError, GarminConnectTooManyRequestsError
+
+# Load a .env file from the current working directory, if present, before
+# reading any GARMIN_* / MCP_* config below. This lets deployments (e.g. a
+# host-local systemd unit or `uv run`, neither of which loads .env on its
+# own) keep persistent config in a git-ignored .env file instead of having
+# to export vars in the shell/service environment. Real environment
+# variables already set take precedence (load_dotenv default: no override).
+load_dotenv()
 
 # Import all modules
 from garmin_mcp import token_utils
