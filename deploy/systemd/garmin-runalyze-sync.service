@@ -1,0 +1,12 @@
+[Unit]
+Description=Upload new Garmin activities (original FIT) to Runalyze
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/fojta/claude/garmin/garmin_mcp
+EnvironmentFile=-/home/fojta/claude/garmin/garmin_mcp/.env
+Environment=PYTHONUNBUFFERED=1
+# Running only by default; add --all-types to upload every activity type.
+ExecStart=/home/fojta/.local/bin/uv run --frozen garmin-runalyze-sync

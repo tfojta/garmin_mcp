@@ -1391,10 +1391,31 @@ def test_resolve_download_dir_uses_config_file(monkeypatch, tmp_path):
     assert result == os.path.abspath(str(tmp_path / "saved"))
 
 
-def test_resolve_download_dir_returns_none_when_unconfigured(monkeypatch, tmp_path):
+def test_resolve_download_dir_defaults_when_unconfigured(monkeypatch, tmp_path):
     monkeypatch.delenv("GARMIN_FIT_DOWNLOAD_DIR", raising=False)
     monkeypatch.setenv("GARMIN_FIT_CONFIG", str(tmp_path / "missing.json"))
-    assert activity_analysis._resolve_download_dir(None) is None
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    assert activity_analysis._resolve_download_dir(None) == str(
+        tmp_path / "data" / "garmin_mcp" / "activities"
+    )
+
+
+def test_resolve_download_dir_relative_goes_under_default(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    assert activity_analysis._resolve_download_dir("runs") == str(
+        tmp_path / "data" / "garmin_mcp" / "activities" / "runs"
+    )
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows paths are valid on Windows")
+@pytest.mark.parametrize("win_path", [
+    r"C:\Users\TOMASF~1\AppData\Local\Temp\claude\scratchpad\fit",
+    "C:/Users/me/fit",
+    r"\\server\share\fit",
+])
+def test_resolve_download_dir_rejects_windows_path(win_path):
+    with pytest.raises(ValueError, match="Windows path"):
+        activity_analysis._resolve_download_dir(win_path)
 
 
 def test_read_fit_config_missing_returns_empty(monkeypatch, tmp_path):
@@ -1402,12 +1423,15 @@ def test_read_fit_config_missing_returns_empty(monkeypatch, tmp_path):
     assert activity_analysis._read_fit_config() == {}
 
 
-def test_resolve_download_dir_config_missing_key_returns_none(monkeypatch, tmp_path):
+def test_resolve_download_dir_config_missing_key_uses_default(monkeypatch, tmp_path):
     monkeypatch.delenv("GARMIN_FIT_DOWNLOAD_DIR", raising=False)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     cfg = tmp_path / "cfg.json"
     monkeypatch.setenv("GARMIN_FIT_CONFIG", str(cfg))
     cfg.write_text('{"other": "value"}')
-    assert activity_analysis._resolve_download_dir(None) is None
+    assert activity_analysis._resolve_download_dir(None) == (
+        activity_analysis._default_download_dir()
+    )
 
 
 def test_read_fit_config_non_dict_returns_empty(monkeypatch, tmp_path):
@@ -1518,20 +1542,79 @@ async def test_download_activity_file_invalid_format(
 
 
 @pytest.mark.asyncio
-async def test_download_activity_file_needs_setup(
+async def test_download_activity_file_uses_default_dir(
     app_with_activity_analysis, mock_garmin_client, monkeypatch, tmp_path
 ):
     monkeypatch.delenv("GARMIN_FIT_DOWNLOAD_DIR", raising=False)
     monkeypatch.setenv("GARMIN_FIT_CONFIG", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    mock_garmin_client.download_activity.return_value = _make_fit_zip(b"\x0e\x10FIT")
 
     result = await app_with_activity_analysis.call_tool(
         "download_activity_file", {"activity_id": ACTIVITY_ID}
     )
     data = json.loads(result[0][0].text)
 
-    assert data["status"] == "needs_setup"
-    assert "suggested_default" in data
+    expected = tmp_path / "data" / "garmin_mcp" / "activities" / f"{ACTIVITY_ID}.fit"
+    assert data["file_path"] == str(expected)
+    assert expected.read_bytes() == b"\x0e\x10FIT"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Windows paths are valid on Windows")
+async def test_download_activity_file_rejects_windows_dir(
+    app_with_activity_analysis, mock_garmin_client, monkeypatch, tmp_path
+):
+    monkeypatch.chdir(tmp_path)
+    win = r"C:\Users\me\AppData\Local\Temp\scratchpad\fit"
+    result = await app_with_activity_analysis.call_tool(
+        "download_activity_file", {"activity_id": ACTIVITY_ID, "output_dir": win}
+    )
+    data = json.loads(result[0][0].text)
+
+    assert "Windows path" in data["error"]
+    assert "return_content" in data["error"]
+    assert list(tmp_path.iterdir()) == []  # no "C:\Users..." folder created
     mock_garmin_client.download_activity.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_activity_file_return_content(
+    app_with_activity_analysis, mock_garmin_client, monkeypatch, tmp_path
+):
+    import base64
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("GARMIN_FIT_DOWNLOAD_DIR", raising=False)
+    monkeypatch.setenv("GARMIN_FIT_CONFIG", str(tmp_path / "missing.json"))
+    fit_bytes = b"\x0e\x10FITDATA\x00\xff"
+    mock_garmin_client.download_activity.return_value = _make_fit_zip(fit_bytes)
+
+    result = await app_with_activity_analysis.call_tool(
+        "download_activity_file",
+        # Even a foreign path is fine: nothing is written in this mode.
+        {"activity_id": ACTIVITY_ID, "return_content": True, "output_dir": r"C:\x"},
+    )
+    data = json.loads(result[0][0].text)
+
+    assert base64.b64decode(data["content_base64"]) == fit_bytes
+    assert data["file_name"] == f"{ACTIVITY_ID}.fit"
+    assert data["size_bytes"] == len(fit_bytes)
+    assert "file_path" not in data
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Windows paths are valid on Windows")
+async def test_set_fit_download_dir_rejects_windows_path(
+    app_with_activity_analysis, monkeypatch, tmp_path
+):
+    cfg = tmp_path / "fit_config.json"
+    monkeypatch.setenv("GARMIN_FIT_CONFIG", str(cfg))
+    result = await app_with_activity_analysis.call_tool(
+        "set_fit_download_dir", {"path": r"C:\Users\me\fit"}
+    )
+    assert "Windows path" in json.loads(result[0][0].text)["error"]
+    assert not cfg.exists()
 
 
 @pytest.mark.asyncio

@@ -11,10 +11,12 @@ Exposes data not available through the REST API:
 - Temperature correlation with HR and power
 - Variability Index per session and lap
 """
+import base64
 import gzip
 import io
 import json
 import os
+import sys
 import uuid
 import zipfile
 from typing import Any, Dict, List, Optional, Union
@@ -701,23 +703,90 @@ def _write_fit_config(dir_path: str) -> None:
         json.dump(cfg, f, indent=2)
 
 
-def _resolve_download_dir(output_dir: Optional[str]) -> Optional[str]:
+_DEFAULT_DOWNLOAD_SUBDIR = os.path.join("garmin_mcp", "activities")
+
+
+def _default_download_dir() -> str:
+    """Built-in download directory used when nothing else is configured.
+
+    $XDG_DATA_HOME/garmin_mcp/activities (default
+    ~/.local/share/garmin_mcp/activities). Always absolute and on the host
+    running the server.
+    """
+    base = os.getenv("XDG_DATA_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "share"
+    )
+    return os.path.abspath(os.path.join(base, _DEFAULT_DOWNLOAD_SUBDIR))
+
+
+def _looks_like_windows_path(path: str) -> bool:
+    """True for drive-letter (C:\\..., C:/...) or UNC (\\\\server\\...) paths."""
+    return bool(
+        (len(path) >= 2 and path[0].isalpha() and path[1] == ":")
+        or path.startswith("\\\\")
+    )
+
+
+def _normalize_dir(path: str, source: str) -> str:
+    """Turn a configured/requested directory into an absolute host path.
+
+    - "~" is expanded; absolute paths are kept as-is.
+    - Relative paths are placed under the default download directory rather
+      than the server's (arbitrary) working directory.
+    - A Windows path on a non-Windows host (typically an MCP client on
+      Windows talking to this server over HTTP) is rejected instead of being
+      silently treated as a relative folder named "C:\\Users\\...".
+    """
+    raw = str(path).strip()
+    if os.name != "nt" and _looks_like_windows_path(raw):
+        raise ValueError(
+            f"{source} '{raw}' is a Windows path, but this server runs on "
+            f"{sys.platform} and can only write to its own filesystem. Use a "
+            "path on the server host, omit it to use the default "
+            f"({_default_download_dir()}), or pass return_content=true to get "
+            "the file back as base64."
+        )
+    expanded = os.path.expanduser(raw)
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(_default_download_dir(), expanded)
+    return os.path.abspath(expanded)
+
+
+def _resolve_download_dir(output_dir: Optional[str]) -> str:
     """Resolve the directory for saving activity files (first match wins):
 
     1. output_dir argument (one-off; not persisted)
     2. GARMIN_FIT_DOWNLOAD_DIR environment variable
     3. persisted config (download_dir)
-    Returns an absolute path, or None when nothing is configured.
+    4. built-in default (_default_download_dir())
+    Returns an absolute path. Raises ValueError for paths that cannot exist on
+    this host (see _normalize_dir).
     """
-    if output_dir:
-        return os.path.abspath(os.path.expanduser(output_dir))
+    if output_dir and str(output_dir).strip():
+        return _normalize_dir(output_dir, "output_dir")
     env_dir = os.getenv("GARMIN_FIT_DOWNLOAD_DIR")
     if env_dir:
-        return os.path.abspath(os.path.expanduser(env_dir))
+        return _normalize_dir(env_dir, "GARMIN_FIT_DOWNLOAD_DIR")
     cfg_dir = _read_fit_config().get("download_dir")
     if cfg_dir:
-        return os.path.abspath(os.path.expanduser(cfg_dir))
-    return None
+        return _normalize_dir(cfg_dir, "Configured download_dir")
+    return _default_download_dir()
+
+
+def _download_original_fit(client, activity_id: int) -> bytes:
+    """Download the original FIT for an activity, unzipped to raw FIT bytes.
+
+    This is the device's own file (download-service/files/activity/<id>),
+    so it keeps Garmin's proprietary messages/fields (e.g. message 140).
+    """
+    from garminconnect import Garmin
+
+    data = client.download_activity(
+        int(activity_id), dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL
+    )
+    if not data:
+        raise ValueError(f"No FIT data returned for activity {activity_id}")
+    return _extract_fit_bytes(bytes(data))
 
 
 def _safe_avg(values: list) -> Optional[float]:
@@ -1930,27 +1999,34 @@ def register_tools(app):
         activity_id: Union[int, str],
         format: str = "fit",
         output_dir: Optional[str] = None,
+        return_content: bool = False,
     ) -> str:
-        """Download an activity and save it to disk as a file.
+        """Download an activity file, saved on the server host or returned inline.
 
-        Saves the activity in the requested format. Defaults to the original .fit
-        file; Garmin also supports gpx, tcx, and csv.
+        Defaults to the original .fit file (unzipped from Garmin's download
+        service, so Garmin's proprietary messages/fields are preserved); Garmin
+        also supports gpx, tcx, and csv.
 
-        Directory resolution (first match wins):
+        The file is written on the machine running this MCP server, which may
+        not be the machine the client runs on. If the client needs the bytes
+        itself, pass return_content=true: the file is then returned as base64
+        in "content_base64" and nothing is written to disk.
+
+        Directory resolution when saving (first match wins):
           1. output_dir argument (one-off; not persisted)
           2. GARMIN_FIT_DOWNLOAD_DIR environment variable
           3. persisted config (set via set_fit_download_dir)
-        If none is configured, returns status "needs_setup" with a suggested
-        default (the server's current working directory). In that case, ask the
-        user where to save, call set_fit_download_dir(path), then call this tool
-        again.
+          4. default: ~/.local/share/garmin_mcp/activities on the server host
+        Relative paths are placed under the default directory. Windows paths
+        (C:\\...) are rejected when the server is not on Windows.
 
         Files are named "{activity_id}.{ext}" and overwrite any existing file.
 
         Args:
             activity_id: Garmin activity ID
             format: One of fit, gpx, tcx, csv (default fit)
-            output_dir: Optional one-off directory override (not persisted)
+            output_dir: Optional one-off directory on the server host (not persisted)
+            return_content: Return the file as base64 instead of saving it
         """
         try:
             fmt = str(format).strip().lower()
@@ -1968,23 +2044,14 @@ def register_tools(app):
                     "valid_formats": list(format_map.keys()),
                 }, indent=2)
 
-            download_dir = _resolve_download_dir(output_dir)
-            if download_dir is None:
-                return json.dumps({
-                    "status": "needs_setup",
-                    "suggested_default": os.getcwd(),
-                    "config_path": os.path.expanduser(_get_fit_config_path()),
-                    "message": (
-                        "No download directory configured. Ask the user where to "
-                        "save activity files (offer the current working directory "
-                        "as the default), then call set_fit_download_dir(path) "
-                        "before downloading."
-                    ),
-                }, indent=2)
+            download_dir = None
+            if not return_content:
+                try:
+                    download_dir = _resolve_download_dir(output_dir)
+                except ValueError as path_err:
+                    return json.dumps({"error": str(path_err)}, indent=2)
 
             activity_id = int(activity_id)
-            os.makedirs(download_dir, exist_ok=True)
-
             data = garmin_client.download_activity(
                 activity_id, dl_fmt=format_map[fmt]
             )
@@ -2010,16 +2077,28 @@ def register_tools(app):
             else:
                 payload = raw
 
-            file_path = os.path.join(download_dir, f"{activity_id}.{fmt}")
+            file_name = f"{activity_id}.{fmt}"
+            if return_content:
+                return json.dumps({
+                    "activity_id": activity_id,
+                    "format": fmt,
+                    "file_name": file_name,
+                    "size_bytes": len(payload),
+                    "content_base64": base64.b64encode(payload).decode("ascii"),
+                    "message": "Activity file returned inline (not saved on the server).",
+                }, indent=2)
+
+            os.makedirs(download_dir, exist_ok=True)
+            file_path = os.path.join(download_dir, file_name)
             with open(file_path, "wb") as f:
                 f.write(payload)
 
             return json.dumps({
                 "activity_id": activity_id,
                 "format": fmt,
-                "file_path": os.path.abspath(file_path),
+                "file_path": file_path,
                 "size_bytes": len(payload),
-                "message": "Activity file saved.",
+                "message": "Activity file saved on the server host.",
             }, indent=2)
 
         except Exception as e:
@@ -2034,12 +2113,16 @@ def register_tools(app):
         download_activity_file can save files without asking again.
 
         Args:
-            path: Directory where activity files (.fit/.gpx/.tcx/.csv) are saved.
-                  Pass the current working directory to keep files where the
-                  server runs.
+            path: Directory on the server host where activity files
+                  (.fit/.gpx/.tcx/.csv) are saved. Relative paths go under
+                  the default directory; Windows paths are rejected on
+                  non-Windows hosts.
         """
         try:
-            abspath = os.path.abspath(os.path.expanduser(path))
+            try:
+                abspath = _normalize_dir(path, "path")
+            except ValueError as path_err:
+                return json.dumps({"error": str(path_err)}, indent=2)
             os.makedirs(abspath, exist_ok=True)
             _write_fit_config(abspath)
             return json.dumps({
