@@ -138,6 +138,13 @@ server process is bound to one Garmin account; running multiple accounts means r
 server instances, each with its own `GARMINTOKENS` directory (see README's "Using more than one
 Garmin account"). Token directories/files are always chmod'd owner-only after being written.
 
+Garmin's DI OAuth **rotates the refresh token on every refresh** (access token lives ~26 h), and
+garminconnect only writes the token file, never re-reads it. Any process that shares a token
+store with another (the server and `garmin-runalyze-sync` do) must call `token_sync.install(garmin)`
+before `garmin.login(tokenstore)`: it wraps the refresh so it runs under an `flock` and first adopts
+tokens another process already wrote. Without it, whichever process refreshes second is left with
+a dead refresh token and gets 401 on every call until restarted.
+
 ### Raw workout JSON quirks
 
 `workout_builders.py` provides high-level builders (`create_walk_run_workout`,

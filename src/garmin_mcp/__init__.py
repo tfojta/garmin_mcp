@@ -29,6 +29,7 @@ load_dotenv()
 
 # Import all modules
 from garmin_mcp import token_utils
+from garmin_mcp import token_sync
 from garmin_mcp import activity_management
 from garmin_mcp import health_wellness
 from garmin_mcp import user_profile
@@ -633,6 +634,7 @@ def init_api(email, password, tokenstore=None, tokenstore_base64=None, is_cn=Non
         # stderr is silenced for this thread only, for the same reason.
         with _suppress_stderr_in_this_thread():
             garmin = Garmin(is_cn=is_cn)
+            token_sync.install(garmin)
             garmin.login(tokenstore)
 
     except (FileNotFoundError, GarminConnectConnectionError, GarminConnectTooManyRequestsError, GarminConnectAuthenticationError) as token_error:
@@ -667,6 +669,7 @@ def init_api(email, password, tokenstore=None, tokenstore_base64=None, is_cn=Non
             garmin = Garmin(
                 email=email, password=password, is_cn=is_cn, prompt_mfa=get_mfa, return_on_mfa=True
             )
+            token_sync.install(garmin)
             # sys.stdout is a _ThreadFilteredStream (installed in main());
             # any stray progress output from this call is already discarded
             # without a local swap here (see the token-load path above).
@@ -679,6 +682,8 @@ def init_api(email, password, tokenstore=None, tokenstore_base64=None, is_cn=Non
                 garmin.resume_login(result2, mfa_code)
             # Save Oauth1 and Oauth2 token files to directory for next login
             garmin.client.dump(tokenstore)
+            # Persist later refreshes too (Garmin rotates the refresh token).
+            garmin.client._tokenstore_path = tokenstore
             # Restrict the freshly written tokens to owner-only. These are
             # ~6-month bearer credentials; the default umask would otherwise
             # leave them world-readable on multi-user hosts.

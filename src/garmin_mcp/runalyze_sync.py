@@ -22,7 +22,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 
-from garmin_mcp import runalyze, token_utils
+from garmin_mcp import runalyze, token_sync, token_utils
 
 log = logging.getLogger("garmin-runalyze-sync")
 
@@ -41,6 +41,7 @@ def _login():
     tokenstore = token_utils.get_token_path()
     is_cn = os.getenv("GARMIN_IS_CN", "false").lower() in ("true", "1", "yes")
     garmin = Garmin(is_cn=is_cn)
+    token_sync.install(garmin)
     # garminconnect can be chatty on stderr during token load.
     old_stderr, sys.stderr = sys.stderr, io.StringIO()
     try:
